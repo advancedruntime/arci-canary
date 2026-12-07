@@ -1,4 +1,4 @@
 self-hosted-runner:
   labels:
     - arci-4vcpu
-    - arci-4vcpu-noskip
+    - arci-4vcpu-clean
