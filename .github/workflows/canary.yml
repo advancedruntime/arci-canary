@@ -1,6 +1,6 @@
 # Every five minutes, one trivial job on each arci runner label and one on a
 # GitHub-hosted runner. The report job waits for them until four minutes
-# after the run was queued, then sends each job's label, times and conclusion
+# after this attempt started, then sends each job's label, times and conclusion
 # to https://status.advancedruntime.com/api/ingest/canary with this run's
 # GitHub OIDC token, and cancels whatever is still waiting. The status page
 # accepts only tokens from this file on main.
@@ -48,8 +48,10 @@ jobs:
     steps:
       - name: Wait for the jobs
         run: |
-          created=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at | fromdateiso8601')
-          deadline=$((created + 240))
+          # run_started_at is this attempt's start; created_at stays at the
+          # first attempt's, which would end a re-run's wait at once.
+          started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.run_started_at | fromdateiso8601')
+          deadline=$((started + 240))
           while :; do
             pending=$(gh api "$JOBS" --jq '[.jobs[] | select(.name != "report" and .status != "completed")] | length')
             [ "$pending" -eq 0 ] && break
