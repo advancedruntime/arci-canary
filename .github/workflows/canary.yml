@@ -1,0 +1,85 @@
+# Every five minutes, one trivial job on each arci runner label and one on a
+# GitHub-hosted runner. The report job waits for them until four minutes
+# after this attempt started, then sends each job's label, times and conclusion
+# to https://status.advancedruntime.com/api/ingest/canary with this run's
+# GitHub OIDC token, and cancels whatever is still waiting. The status page
+# accepts only tokens from this file on main.
+name: canary
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  arci-4vcpu:
+    runs-on: arci-4vcpu
+    timeout-minutes: 4
+    steps:
+      - run: uname -sm && nproc
+
+  arci-4vcpu-clean:
+    runs-on: arci-4vcpu-clean
+    timeout-minutes: 4
+    steps:
+      - run: uname -sm && nproc
+
+  # The baseline: when this job does not succeed, GitHub itself is
+  # struggling, and the status page counts the run for neither arci nor arvm.
+  ubuntu-latest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - run: uname -sm && nproc
+
+  # Never `needs:` the jobs above: with no runner for a label, they would
+  # wait and the report would never be sent.
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      actions: write # read this run's jobs, cancel the leftovers
+      id-token: write # the OIDC token the status page verifies
+    env:
+      GH_TOKEN: ${{ github.token }}
+      JOBS: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs
+    steps:
+      - name: Wait for the jobs
+        run: |
+          # run_started_at is this attempt's start; created_at stays at the
+          # first attempt's, which would end a re-run's wait at once.
+          started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.run_started_at | fromdateiso8601')
+          deadline=$((started + 240))
+          while :; do
+            pending=$(gh api "$JOBS" --jq '[.jobs[] | select(.name != "report" and .status != "completed")] | length')
+            [ "$pending" -eq 0 ] && break
+            [ "$(date +%s)" -ge "$deadline" ] && break
+            sleep 10
+          done
+      # Only label, times and conclusion leave this job. A job that is still
+      # queued, or completed without a runner, never started.
+      - name: Report
+        run: |
+          gh api "$JOBS" --jq '{
+            run_id: '"$GITHUB_RUN_ID"',
+            run_attempt: '"$GITHUB_RUN_ATTEMPT"',
+            jobs: [.jobs[] | select(.name != "report") | {
+              label: .name,
+              created_at: .created_at,
+              started_at: (if .status == "in_progress" or (.status == "completed" and (.runner_name // "") != "") then .started_at else null end),
+              completed_at: (if .status == "completed" then .completed_at else null end),
+              conclusion: (if .status == "completed" then .conclusion else null end)
+            }]
+          }' > report.json
+          cat report.json
+          token=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://status.advancedruntime.com" | jq -r .value)
+          curl -fsS --retry 3 --retry-all-errors -X POST https://status.advancedruntime.com/api/ingest/canary \
+            -H "Authorization: Bearer $token" -H "Content-Type: application/json" --data-binary @report.json
+      - name: Cancel jobs still waiting
+        if: always()
+        run: |
+          pending=$(gh api "$JOBS" --jq '[.jobs[] | select(.name != "report" and .status != "completed")] | length')
+          if [ "$pending" -gt 0 ]; then gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel"; fi
